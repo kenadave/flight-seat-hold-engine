@@ -5,3 +5,8 @@ Functional Requirements:
 4) Confirm booking: Users with valid hold_token can perform the payment and reserve the seat which will change the seat status from HELD to BOOKED
 5) Automatic hold expiration: if the user does not confirm the payment within the TTL, release the seat and change the status from HELD to AVAILABLE
 6) Manual hold cancellation: Users can manually cancel the held seat within the TTL, releasing the seat automatically and by making seat available in the seat inventory
+
+
+Non-Funtional Requirements:
+1) Strict consistency on writes: concurrent bookings should be linearized so only one booking succeeds. Zero tolerance for double booking
+2) 
