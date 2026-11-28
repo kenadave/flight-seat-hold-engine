@@ -8,5 +8,9 @@ Functional Requirements:
 
 
 Non-Funtional Requirements:
+Consistency and Correctness
 1) Strict consistency on writes: concurrent bookings should be linearized so only one booking succeeds. Zero tolerance for double booking
-2) 
+2) Idempotency : retrying the held tickets with same idempotency_key should not charge double / duplicate bookings
+3) eventual consistency on expiration : Post 10 min TTL the seat should be AVAILABLE in the inventory within 5s, even if the worker node crashes
+
+Performance and Latency
