@@ -114,7 +114,7 @@ Hold Contention rate tell us:
    2) If there is a Redis Primary and many Read replicas during burst traffic, then lagging of the replication can cause
    3) Browser / CDN caching headers
    4) No real time updates happened on the front end, even though the Backend was up to date
-4) 
+3) Capacity and Rate limiting decisions 
 
 
 
