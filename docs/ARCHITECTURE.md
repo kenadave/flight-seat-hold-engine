@@ -1,120 +1,232 @@
-Functional Requirements:
-1) View real-time seat map: Users can view the seat map of the selected flight, along with the live seat status ( BOOKED, EMPTY, HELD), cabin class, seat number, price
-2) Place temporary seat hold: Users can select one or more seats and place a temporary hold on it for a time (exp. 10 minutes) receiving a unique hold_token
-3) Prevent contention holds: If two users simultaneously try to book a seat, the system must grant a hold to one user only and immediately reject the other user with conflict response
-4) Confirm booking: Users with valid hold_token can perform the payment and reserve the seat which will change the seat status from HELD to BOOKED
-5) Automatic hold expiration: if the user does not confirm the payment within the TTL, release the seat and change the status from HELD to AVAILABLE
-6) Manual hold cancellation: Users can manually cancel the held seat within the TTL, releasing the seat automatically and by making seat available in the seat inventory
+# Flight Seat Reservation System: Architecture, Requirements & Technical Review
 
+## 1. Technical Validity Review & Architectural Notes
 
-Non-Funtional Requirements:
-Consistency and Correctness
-1) Strict consistency on writes: concurrent bookings should be linearized so only one booking succeeds. Zero tolerance for double booking
-2) Idempotency : retrying the held tickets with same idempotency_key should not charge double / duplicate bookings
-   Strict consistency means if multiple users are trying to book a single seat, only one should be succeeded ( Implemented by Redis Lua script )
-   Idempotency means single user may book the same seat twice. Use Idempotency_key in the cache and return the same response.
-4) eventual consistency on expiration : Post 10 min TTL the seat should be AVAILABLE in the inventory within 5s, even if the worker node crashes. "Even if the worker node crashes" is important here because need to track the internal clocks. Generally if node crashes, load balancer will get to know, but that is not the case here.
+Overall, your system design notes are **architecturally sound** and reflect industry best practices for high-concurrency reservation systems (such as airline ticketing or flash-sale inventory). Below is a validation of your key concepts along with a few minor corrections and clarifications to strengthen the design:
 
-Performance and Latency
-1) Seat Map Reads : p99 latency < 50ms under normal load and < 100ms in the flash sale scenario via in-memory caching
-   User → API Gateway (WebFlux) → SeatInventory Service (GET /flights/{id}/seats) → Redis → Serialize SeatDTO to JSON → Return
-   How p99 solves what average hides
-   if 99 requests take 10ms and the 100th takes 10s, then avg is 109.9ms
-   but,
-   line up all 100 requests in ascending order and check the last request ( top 1% requests ) that 10000ms will trigger alert automatically
+* **Status Naming Consistency (`EMPTY` vs. `AVAILABLE`):** In the seat map view requirement, you used `EMPTY`, while in expiration/cancellation requirements, you used `AVAILABLE`. Standardizing on `AVAILABLE` (with `HELD` and `BOOKED`) across the API and database prevents mapping bugs.
+* **WebFlux Connection Lifecycle (Minor Clarification):** WebFlux (Netty) does **not** drop the user's TCP connection while waiting for Redis. Instead, it frees the **worker thread** (putting the connection in a non-blocking waiting state via OS epoll/kqueue) so that the thread can serve thousands of other active connections until Redis responds.
+* **p99 Latency Math Check:** Your example math is exact: $(99 \times 10\text{ms} + 1 \times 10,000\text{ms}) / 100 = 109.9\text{ms}$ average, whereas the 99th percentile (p99) isolates the tail latency outlier.
+* **TTL & Worker Node Crash Resilience:** Storing the hold expiration directly in Redis using native key TTL (`EX` / `PX`) and/or recording an explicit `hold_expires_at` timestamp in PostgreSQL ensures expiration is decoupled from application worker nodes. Even if an app node crashes, Redis's internal clock expires the key automatically, and database queries checking `hold_expires_at > NOW()` remain accurate. *(Note: Relying solely on Redis Keyspace Notifications for expiration events can be lossy if a subscriber is down; pairing Redis TTL with a periodic DB cleanup sweep or lazy expiration check guarantees the 5-second SLA).*
+* **Pre-Serialized JSON Optimization:** Caching pre-serialized JSON (or binary/byte arrays) in Redis is a valid JVM optimization to avoid GC pressure from allocating thousands of short-lived `SeatDTO` objects per second. However, mutating a single seat's status inside a large JSON string in Redis can be tricky; storing seats as a **Redis Hash** (`HSET flight:{id}:seats 12A '{"status":"HELD",...}'`) allows atomic `HSET` updates to individual seats while keeping payloads pre-serialized.
+* **PostgreSQL Locking (`FOR UPDATE` vs. `FOR UPDATE SKIP LOCKED`):**
+  * `FOR UPDATE SKIP LOCKED` is ideal when picking *any* available item from a queue/pool without waiting.
+  * When targeting a **specific** seat or `hold_token` (as in Step 4a of your booking confirmation flow), standard `SELECT ... FOR UPDATE` (or `NOWAIT` to fail fast rather than wait) is appropriate because you want to lock that exact row, not skip it.
+* **Dual-Write Sync (PostgreSQL + Redis):** In your booking confirmation flow, updating Redis *after* the PostgreSQL transaction commits introduces a tiny window where a crash before the Redis update leaves Redis stale (`HELD` instead of `BOOKED`). Using the **Transactional Outbox / CDC (Debezium)** to also update Redis—or having Redis reads fall back/reconcile with DB state—makes cache synchronization completely fault-tolerant.
 
-   Component        Normal Traffic  Flash Sale     Why it took time
-   API Gateway        3-5ms           10-15ms         TLS Handshakes, rate limiting checks, Netty event-loop queuing under burst traffic
-   Java App            5ms            15-25ms         Thread/Pool Connection, JSON serialization of 180+ seats, minor GC pauses
-   Redis              1-2ms            5-10ms         Single threaded Redis command queue slightly backs up when processing thousands of Lua scripts
-   Network Jitter     5-8ms           20-30ms         TCP packet queuing at 99th percentile
-   Total p99 latency  15-20ms         50-80ms
+---
 
-   Spring WebFlux uses Netty, in which there are event-loop threads. Each thread runs on 1 CPU core, so for 8-core CPU, there will be 8 threads.
-   Traditional tomcat will take request from user, give it to Redis and then wait for its response. While WebFlux will send the request from a user, fire to Redis and never waits. The WebFlux drop's that user's connection and registers a callback ( "call me back once done" ). OS taps again on that request once the response arrives. Meanwhile WebFlux has sent many other user's connections.
+## 2. Functional Requirements
 
-   JSON serialization of 180+ seats : There will be a SeatDto which needs to be converted to JSON for all the users which will involve serialization and deserializations.
-   For every HTTP requests, there will be short-lived java objects created in the memory. The Eden space will be filled up for the 5000 RPS in 1-2s. JVMs run minor GC, pauses the threads for 2-10ms, which comes into p99 latency.
-   Have pre-serialized JSON stored in Redis, just change the status and return in Java app
-   The Redis and Lua scripts execution happen in single thread. Lua is scripting language. There is a built in Lua interpreter in Redis.
+1. **View Real-Time Seat Map:**
+   * Users can view the live seat map for a selected flight, including seat number, cabin class, price, and real-time status (`AVAILABLE`, `HELD`, `BOOKED`).
+2. **Place Temporary Seat Hold:**
+   * Users can select one or more available seats and place a temporary hold for a configured TTL (e.g., 10 minutes), receiving a unique `hold_token` generated by the backend.
+3. **Prevent Contention Holds:**
+   * If two or more users simultaneously attempt to hold the same seat, the system must grant the hold to exactly one user and immediately reject the others with an HTTP `409 Conflict` response.
+4. **Confirm Booking:**
+   * Users presenting a valid, unexpired `hold_token` can complete payment and confirm the reservation, transitioning the seat status from `HELD` to `BOOKED`.
+5. **Automatic Hold Expiration:**
+   * If payment is not confirmed before the TTL expires, the system automatically releases the hold and transitions the seat status back to `AVAILABLE`.
+6. **Manual Hold Cancellation:**
+   * Users can explicitly cancel an active hold within the TTL window, immediately releasing the seat back to `AVAILABLE` inventory.
 
-   Approach A: Without Lua Script. Two Separate Network calls ( Race Condition )
-               user A tries to get a seat. Post 0.1ms user B also tries to get a seat. User A sets the seat as held and Redis does not check if User B also tries to hold the same seat.
+---
 
-   Approach B: Single Atomic Operation without Race condition:
-               Instead of direct Redis command, there will be a Lua script where we will be checking if the seat is available or not. Until then other users will be waiting in queue in Redis RAM because Redis is single threaded.
+## 3. Non-Functional Requirements
 
-   FOR UPDATE SKIP LOCKED:-
-   Select and Update in single transaction will retain the Atomicity
-   In PostgreSQL default isolation level, the selecting rows does not have a lock. So, if User A tries to select and Update, then User B can also select the same row and will wait until the User A's transaction releases the lock and updates the same row.
-   To avoid this, use "FOR UPDATE SKIP LOCKED" in select to acquire a lock at the time of select itself. So User B wont be able to see the row which is locked for User A during select.
+### Consistency & Correctness
+* **Strict Write Consistency (Linearizability):** Concurrent hold or booking attempts on the same seat are serialized so at most one succeeds. Zero tolerance for double-booking.
+* **Idempotency:** Retrying a hold or booking confirmation request with the same `Idempotency-Key` (generated by the client/frontend upon clicking *Pay & Confirm*) must not double-charge or create duplicate bookings; it must return the cached original response.
+* **Eventual Consistency on Expiration:** Within 5 seconds of the 10-minute TTL expiring, the seat must reflect as `AVAILABLE` in inventory—even if application worker nodes crash—by relying on centralized expiration timestamps/TTLs rather than local node timers.
 
-    OutBox Architectural Pattern:
-   There will be a outbox_events table and tool which relays PostgreSQL's Write Ahead Logs (WAL)
-   The duplicates are handled by Idempotent Consumer
+### Performance & Latency SLAs
+* **Seat Map Reads:** `p99 < 50ms` under normal load; `p99 < 100ms` during flash sales.
+* **Seat Hold Writes:** `p99 < 80ms`.
+* **Booking Confirmation Writes:** `p99 < 150ms`.
 
-   2) Seat Hold Write:
-      p99 latency < 80ms
-      User → API Gateway (WebFlux) → SeatInventory Service (POST /holds) → Redis Lua Script (checks + locks + updates seat map atomically) → Publish SeatHeld event to Kafka (async) → Return 201 Created (hold_token)
-   3) Booking confirmation:
-      p99 latency < 150ms
-      1. User sends POST /bookings/confirm (with hold_token + Idempotency-Key)
-      2. API Gateway (WebFlux) → Booking Microservice
-      3. Check Idempotency-Key in Redis/PostgreSQL (if already processed, return saved 200 OK)
-      4. Begin Synchronous PostgreSQL ACID Transaction:
-         a. Validate & lock exact seat row (SELECT ... FOR UPDATE WHERE hold_token = ? AND status = 'HELD' AND hold_expires_at > NOW())
-         b. Update seat status to 'BOOKED' & insert row into 'bookings' table
-         c. Insert 'BookingConfirmed' event into 'outbox_events' table
-         d. COMMIT Transaction
-      5. Update Redis seat map (12A → 'BOOKED') & delete temporary hold key
-      6. Return 200 OK (Booking Receipt) to User
-         --- (Asynchronous Background Flow) ---
-      7. Outbox Poller / Debezium reads 'outbox_events' → publishes to Kafka → Notification Service emails ticket (using event_id to skip duplicates)
+#### Latency Budget Breakdown (Seat Map Reads)
 
-      
-Hold-Token :
-Generated by backend-system to make sure the user's seat is held until the user confirms the booking or the TTL is expired
+| Component | Normal Traffic | Flash Sale | Bottleneck / Latency Driver |
+| :--- | :--- | :--- | :--- |
+| **API Gateway** | 3–5 ms | 10–15 ms | TLS handshakes, rate-limiting checks, Netty event-loop queuing under burst traffic |
+| **Java App (WebFlux)** | 5 ms | 15–25 ms | Connection pooling, JSON serialization of 180+ seats, minor JVM GC pauses |
+| **Redis** | 1–2 ms | 5–10 ms | Single-threaded command queue backing up under thousands of concurrent Lua scripts |
+| **Network Jitter** | 5–8 ms | 20–30 ms | TCP packet queuing at the 99th percentile |
+| **Total p99 Latency** | **15–20 ms** | **50–80 ms** | Well within the `< 50ms` normal and `< 100ms` flash sale targets |
 
-Idempotency-key:
-Generated by the front end when user clicks on Pay and confirm.
+---
 
-How the 10 minute timer works in the Async Process :
-a) User holds the seat
-b) The status is updated in Redis, Lua script calculates expires_at field in the JSON
-c) The same data is sent to Postgres. The time is not set as now()
-d) If the Redis crashes in between, it will calculate like, time remaining = fetch time from Postgres - current time
+## 4. Core Concurrency & Performance Mechanisms
 
-In a distributed system with Redis + Kafka + Postgres, there will be a background reconciliation job running
-It performs below jobs:-
-Job A : Post TTL, the hold_token is deleted from Redis, but it is not sent to Postgres to update the row. This reconciliation job updates the row and makes it available from held by running a query.
-Job B : Redis to DB sync drift
+### Non-Blocking I/O (Spring WebFlux & Netty)
+* Traditional servlet containers (e.g., Tomcat) assign one OS thread per request, blocking that thread while waiting on Redis or database I/O.
+* **Spring WebFlux (Netty)** uses a small, fixed pool of event-loop threads (typically 1 thread per CPU core, e.g., 8 threads on an 8-core machine). When querying Redis, WebFlux registers a non-blocking callback and releases the thread to handle other incoming requests until the OS signals that Redis's response has arrived.
 
-5) Scalability and Throughput
-Flash Sale Contention : Support Burst traffic of 5000+ RPS for a single flight without DB connection Pool exhaustion
-Horizontal Statelessness : All API and worker nodes should be stateless so that they can scale horizontally
+### JVM GC Mitigation via Pre-Serialized Payloads
+* Serializing 180+ `SeatDTO` objects into JSON on every request at 5,000+ RPS rapidly fills the JVM Eden space (within 1–2 seconds), triggering frequent Minor GC pauses (2–10 ms) that degrade `p99` latency.
+* **Optimization:** Store pre-serialized JSON fragments per seat in Redis (e.g., inside a Redis Hash) so the Java service only updates individual seat entries on state changes and streams cached bytes directly to the HTTP response.
 
-6) Availability and Fault Tolerance:
-The seat map should be published to user even if the payment and notification service crashes
-Graceful Degradation and Failover:
-If Redis experience a node failover, the Postgres should be back with the row level locking, rather than double holds
-Zero Event Loss:
-All messages should be published on Kafka using OutBox pattern and Dead Letter Topics
-8) Observability and Operability:
-Distributed Tracing:
-Using open telemetry, trace end-to-end request correlation between API Gateway, Redis, Kafka, and PostgreSQL using trace_id
-Key metrics:
-Real time Prometheus/Grafana tracking for hold contention rate, active hold count, TTL expiration lag, and cache hit ratio 
-Hold Contention Rate = (Total 409 responses / Total POST /HOLD requests ) * 100
+### Atomic Locking in Redis (Lua Scripting)
+* **Anti-Pattern (Separate Commands):** Issuing a `GET` followed by a `SET` across two network round-trips creates a race condition where two concurrent users (User A and User B, 0.1 ms apart) both read `AVAILABLE` and overwrite each other's hold.
+* **Solution (Redis Lua Script):** Redis executes Lua scripts atomically on its single-threaded execution engine. Checking availability, setting the `HELD` status, storing the `hold_token`, and attaching the TTL happen as one indivisible operation while competing requests queue safely in memory.
 
-Hold Contention rate tell us:
-1) Detect Bot
-2) If the front end is showing stale availability of seats
-   Root Causes:
-   1) The Redis created the lock key but did not update the seat map hash
-   2) If there is a Redis Primary and many Read replicas during burst traffic, then lagging of the replication can cause
-   3) Browser / CDN caching headers
-   4) No real time updates happened on the front end, even though the Backend was up to date
-3) Capacity and Rate limiting decisions 
+### Database Concurrency Control (`FOR UPDATE` vs. `SKIP LOCKED`)
+* Under PostgreSQL's default `READ COMMITTED` isolation level, a standard `SELECT` acquires no row locks, allowing concurrent transactions to read stale state before an `UPDATE`.
+* **`SELECT ... FOR UPDATE`:** Acquires an exclusive row-level lock during the read itself when targeting a specific seat/token, blocking or rejecting conflicting transactions until commit.
+* **`SELECT ... FOR UPDATE SKIP LOCKED`:** Useful when assigning *any* open seat (e.g., auto-assignment), allowing concurrent transactions to skip already-locked rows instead of waiting.
+
+### Transactional Outbox Pattern & Idempotent Consumers
+* To prevent dual-write inconsistencies between PostgreSQL and Kafka, events (`BookingConfirmed`) are written to an `outbox_events` table within the **same local ACID transaction** as the booking record.
+* **Debezium (CDC)** tails PostgreSQL's Write-Ahead Log (WAL) and publishes outbox rows to Kafka asynchronously. Downstream consumers (e.g., Notification Service) track processed `event_id` values to deduplicate at-least-once deliveries.
+
+---
+
+## 5. End-to-End Request Flows
+
+### Flow A: Real-Time Seat Map Read (`p99 < 50ms` / `< 100ms`)
+1. Client sends `GET /flights/{id}/seats`.
+2. **API Gateway (WebFlux)** terminates TLS, enforces rate limits, and routes non-blockingly to **SeatInventory Service**.
+3. **SeatInventory Service** fetches pre-serialized seat map data from **Redis**.
+4. Service returns the JSON payload directly to the client with minimal heap allocation.
+
+### Flow B: Temporary Seat Hold (`p99 < 80ms`)
+1. Client sends `POST /holds` with selected seat(s).
+2. **API Gateway (WebFlux)** forwards the request to **SeatInventory Service**.
+3. **SeatInventory Service** executes an atomic **Redis Lua Script** that:
+   * Verifies all requested seats are currently `AVAILABLE`.
+   * Marks seats as `HELD`, binds them to a backend-generated `hold_token`, and sets the 10-minute TTL.
+   * Rejects immediately (`409 Conflict`) if any seat is already `HELD` or `BOOKED`.
+4. Service asynchronously publishes a `SeatHeld` event to **Kafka** (for audit/analytics or async DB persistence).
+5. Service returns `201 Created` with the `hold_token` and expiration timestamp.
+
+### Flow C: Booking Confirmation (`p99 < 150ms`)
+1. Client generates a unique `Idempotency-Key` upon clicking **Pay & Confirm** and sends `POST /bookings/confirm` with `hold_token` and `Idempotency-Key`.
+2. **API Gateway (WebFlux)** routes to **Booking Service**.
+3. **Idempotency Check:** Booking Service checks Redis/PostgreSQL for `Idempotency-Key`. If already completed, it immediately returns the saved `200 OK` receipt without reprocessing payment or DB writes.
+4. **Synchronous PostgreSQL ACID Transaction:**
+   * `BEGIN;`
+   * Lock and validate the exact seat row:
+     ```sql
+     SELECT * FROM seats
+     WHERE seat_id = ? AND hold_token = ? AND status = 'HELD' AND hold_expires_at > NOW()
+     FOR UPDATE;
+     ```
+   * Update seat status to `BOOKED` and insert the reservation record into `bookings`.
+   * Insert a `BookingConfirmed` event into `outbox_events`.
+   * `COMMIT;`
+5. **Cache Synchronization:** Update the Redis seat map entry (`12A -> BOOKED`) and delete the temporary hold key.
+6. Return `200 OK` (Booking Receipt) to the user.
+7. **Asynchronous Background Flow:**
+   * **Debezium / Outbox Poller** reads `outbox_events` from the WAL and publishes `BookingConfirmed` to **Kafka**.
+   * **Notification Service** consumes the event, checks `event_id` for idempotency, and emails the e-ticket to the passenger.
+# Seat Reservation System: Expiration, Reconciliation & Non-Functional Requirements
+
+This document reviews the technical validity of your asynchronous TTL management, background reconciliation, scalability, fault tolerance, and observability notes, followed by a structured architectural specification.
+
+---
+
+## 1. Technical Validity Review
+
+Your core architecture is sound and reflects strong distributed systems practices. Below is a validation of each concept along with minor technical refinements for production accuracy:
+
+| Concept / Note | Verdict | Technical Validation & Nuances |
+| :--- | :--- | :--- |
+| **Absolute `expires_at` Timestamp** | **Valid (Best Practice)** | Calculating an absolute epoch timestamp (`expires_at`) inside the Redis Lua script (using `redis.call('TIME')` or a synchronized application timestamp) and persisting that exact timestamp to PostgreSQL is essential. Relying on relative durations (`NOW() + 10 min`) across async boundaries causes clock skew and drift. |
+| **Redis Crash Recovery (`expires_at - now`)** | **Valid (With Clock Caveat)** | Rehydrating Redis TTLs from PostgreSQL using `remaining_ttl = expires_at - current_time` works well. **Nuance:** Ensure NTP (Network Time Protocol) clock synchronization across Redis and app nodes, and discard/release any records where `remaining_ttl <= 0`. |
+| **Background Reconciliation Jobs** | **Valid (With Safety Guard)** | **Job A (Expired Holds):** Running a periodic sweeper (`UPDATE seats SET status = 'AVAILABLE', hold_token = NULL WHERE status = 'HELD' AND hold_expires_at < NOW()`) is mandatory because Redis keyspace notifications are fire-and-forget and can be dropped during network blips or node restarts.<br>**Job B (Sync Drift):** Reconciling Redis vs. PostgreSQL state prevents permanent "ghost holds." **Nuance:** Always compare monotonic versions or `updated_at` timestamps before overwriting Redis from Postgres so the reconciler doesn't clobber an active, brand-new hold created milliseconds earlier. |
+| **5,000+ RPS Without DB Pool Exhaustion** | **Valid** | Absorbing burst reads and initial hold contention in single-threaded Redis RAM shields PostgreSQL connection pools (e.g., HikariCP) from connection starvation. |
+| **Graceful Degradation to Postgres** | **Valid (With Throughput Caveat)** | Falling back to PostgreSQL row-level locking (`SELECT ... FOR UPDATE`) during a Redis failover preserves strict correctness (zero double holds). **Nuance:** PostgreSQL cannot sustain 5,000+ concurrent locking writes per second on hot rows—pair this fallback with strict API Gateway rate limiting / load shedding to protect the database. |
+| **Hold Contention Rate & Root Causes** | **Valid (With Lua Atomicity Note)** | The formula `(Total 409 Responses / Total POST /holds Requests) * 100` is an industry-standard SLO/anomaly metric. **Nuance on Root Cause #1:** Because your lock creation and seat map hash update execute inside a *single atomic Redis Lua script*, partial updates between those two keys cannot happen unless a bug exists in the script itself. Replication lag on Read Replicas and lack of frontend push updates (SSE/WebSockets) are the primary real-world culprits. |
+
+---
+
+## 2. Asynchronous 10-Minute Hold Timer & Reconciliation
+
+### 2.1 Hold Lifecycle & Clock Consistency
+To guarantee that a 10-minute hold expires accurately across distributed components without drift:
+
+1. **Hold Initiation:** User sends `POST /holds` for one or more seats.
+2. **Atomic Redis Execution:** The Redis Lua script executes atomically:
+   * Verifies seat status is `AVAILABLE`.
+   * Computes an absolute expiration timestamp: `expires_at = current_epoch_ms + 600,000`.
+   * Sets a dedicated TTL key (`hold:{hold_token}` with `PX 600000`) and updates the flight's seat map hash with `status: HELD` and `expires_at`.
+3. **Async Persistence to PostgreSQL:** The `SeatHeld` event is published to Kafka and consumed by the persistence worker, which writes the exact `expires_at` timestamp into PostgreSQL—never recalculating via database `NOW()`.
+4. **Crash / Failover Recovery:** If Redis loses volatile memory and restarts from PostgreSQL, the recovery loader computes:
+   $$	ext{remaining\_ttl} = 	ext{expires\_at}_{	ext{postgres}} - 	ext{current\_time}$$
+   * If $	ext{remaining\_ttl} > 0$, the key is restored in Redis with `PX remaining_ttl`.
+   * If $	ext{remaining\_ttl} \le 0$, the seat is immediately marked `AVAILABLE`.
+
+### 2.2 Background Reconciliation Engine
+Because Redis TTL expirations are asynchronous and Kafka consumers can experience lag or crashes, a stateless scheduled worker runs every **3–5 seconds** to guarantee eventual consistency within the 5-second SLA:
+
+* **Job A — Expired Hold Sweeper (PostgreSQL Cleanup):**
+  * **Problem:** A hold expires in Redis (`hold_token` is evicted), or the seat map still reflects `HELD` in PostgreSQL because an async event was delayed or dropped.
+  * **Resolution:** Executes a bounded batch update in PostgreSQL:
+    ```sql
+    UPDATE seats
+    SET status = 'AVAILABLE', hold_token = NULL, hold_expires_at = NULL
+    WHERE status = 'HELD' AND hold_expires_at <= NOW();
+    ```
+  * Updates the corresponding Redis seat map entries back to `AVAILABLE`.
+* **Job B — State Drift Reconciler (Redis $\leftrightarrow$ DB Sync):**
+  * **Problem:** Cache drift caused by transient network partitions, Redis failovers, or out-of-order Kafka message processing.
+  * **Resolution:** Compares active flight seat states between PostgreSQL (source of truth for confirmed bookings) and Redis (source of truth for real-time holds), resolving discrepancies using monotonic version numbers so active holds are never prematurely overwritten.
+
+---
+
+## 3. Non-Functional Requirements
+
+### 3.1 Scalability and Throughput
+* **Flash Sale Contention:** Support burst traffic of **5,000+ RPS** for a single high-demand flight without exhausting PostgreSQL connection pools.
+  * *Mechanism:* All seat map reads and initial hold contention checks are absorbed in-memory by Redis and non-blocking WebFlux event loops; PostgreSQL only handles asynchronous hold persistence and final payment confirmations.
+* **Horizontal Statelessness:** All API Gateway, SeatInventory, Booking, and Background Worker nodes must remain completely stateless—storing zero local session or lock state in JVM heap—allowing instant horizontal auto-scaling behind a load balancer.
+
+### 3.2 Availability and Fault Tolerance
+* **Service Isolation (Bulkhead Pattern):** Users must be able to view live seat maps and place holds even if downstream **Payment** or **Notification** services experience outages.
+* **Graceful Degradation & Failover:**
+  * If a Redis primary node fails over and cache state is temporarily unavailable, the SeatInventory service falls back to PostgreSQL row-level locking (`SELECT ... FOR UPDATE`) to serialize hold requests.
+  * *Protection:* During fallback mode, the API Gateway enforces tighter rate limits so row-level lock contention does not overwhelm PostgreSQL CPU/connections.
+* **Zero Event Loss:**
+  * All state-changing domain events (`SeatHeld`, `HoldReleased`, `BookingConfirmed`) are persisted atomically via the **Transactional Outbox Pattern** before publishing to Kafka.
+  * Unprocessable or poisoned consumer messages are routed to **Dead Letter Topics (DLTs)** with alerting for automated replay or manual inspection.
+
+---
+
+## 4. Observability and Operability
+
+### 4.1 End-to-End Distributed Tracing
+* Instrument all services with **OpenTelemetry (OTel)** to propagate a single `trace_id` across the entire request lifecycle:
+  $$	ext{API Gateway (WebFlux)} 
+ightarrow 	ext{Redis (Lua)} 
+ightarrow 	ext{Kafka (Headers)} 
+ightarrow 	ext{PostgreSQL}$$
+* Enables pinpointing tail-latency bottlenecks (`p99`) during flash sales (e.g., distinguishing Redis command queuing from Kafka consumer lag).
+
+### 4.2 Real-Time Metrics & Alerting (Prometheus & Grafana)
+Track the following core operational metrics in real time:
+
+| Metric | Target / Alert Threshold | Purpose |
+| :--- | :--- | :--- |
+| **Hold Contention Rate** | Baseline $< 5\%$; Alert $> 25\%$ | Measures how frequently users clash over the same seats. |
+| **Active Hold Count** | Capacity-bound per flight | Tracks live inventory locked in `HELD` state vs. `AVAILABLE`. |
+| **TTL Expiration Lag** | $< 5	ext{ seconds}$ (SLA) | Measures time elapsed between `expires_at` and seat returning to `AVAILABLE`. |
+| **Cache Hit Ratio** | $> 99\%$ for seat map reads | Ensures flash sale reads are served from Redis rather than PostgreSQL. |
+
+### 4.3 Interpreting Hold Contention Rate
+$$	ext{Hold Contention Rate} = \left( rac{	ext{Total HTTP 409 Conflict Responses}}{	ext{Total POST /holds Requests}} 
+ight) 	imes 100$$
+
+A sudden spike in Hold Contention Rate acts as an early-warning diagnostic signal for three distinct scenarios:
+
+1. **Automated Bot / Scalper Activity:** High-frequency scripts hammering `POST /holds` on the same seat IDs within milliseconds.
+2. **Capacity & Rate-Limiting Triggers:** Signals the API Gateway to tighten per-user/per-IP token bucket limits or enable queue/waiting-room throttling.
+3. **Stale Frontend Seat Availability:** Users are attempting to hold seats that are already `HELD` or `BOOKED` due to one of four root causes:
+   * *Partial Cache Update Bug:* The Lua script created the `hold:{token}` lock key but failed to update the flight's seat map hash (mitigated by strict atomic Lua execution).
+   * *Redis Read Replica Lag:* Under burst traffic, read replicas serving `GET /seats` lag behind the Redis Primary where `POST /holds` writes occur.
+   * *Browser / CDN Caching:* Misconfigured `Cache-Control` headers causing clients or edge nodes to serve cached seat maps.
+   * *Missing Real-Time Push Updates:* The backend state is accurate, but the frontend lacks WebSockets / Server-Sent Events (SSE) or short-polling to refresh the UI while a user deliberates.
+
 
 
 
