@@ -29,3 +29,13 @@ Performance and Latency
 
    Spring WebFlux uses Netty, in which there are event-loop threads. Each thread runs on 1 CPU core, so for 8-core CPU, there will be 8 threads.
    Traditional tomcat will take request from user, give it to Redis and then wait for its response. While WebFlux will send the request from a user, fire to Redis and never waits. The WebFlux drop's that user's connection and registers a callback ( "call me back once done" ). OS taps again on that request once the response arrives. Meanwhile WebFlux has sent many other user's connections.
+
+   JSON serialization of 180+ seats : There will be a SeatDto which needs to be converted to JSON for all the users which will involve serialization and deserializations.
+   For every HTTP requests, there will be short-lived java objects created in the memory. The Eden space will be filled up for the 5000 RPS in 1-2s. JVMs run minor GC, pauses the threads for 2-10ms, which comes into p99 latency.
+   The Redis and Lua scripts execution happen in single thread. Lua is scripting language. There is a built in Lua interpreter in Redis.
+
+   Approach A: Without Lua Script. Two Separate Network calls ( Race Condition )
+               user A tries to get a seat. Post 0.1ms user B also tries to get a seat. User A sets the seat as held and Redis does not check if User B also tries to hold the same seat.
+
+   Approach B: Single Atomic Operation without Race condition:
+               Instead of direct Redis command, there will be a Lua script where we will be checking if the seat is available or not. Until then other users will be waiting in queue in Redis RAM because Redis is single threaded.
